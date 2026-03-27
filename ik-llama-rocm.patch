@@ -1,0 +1,234 @@
+diff --git a/ggml/src/CMakeLists.txt b/ggml/src/CMakeLists.txt
+index 4cf521b1..df8958bd 100644
+--- a/ggml/src/CMakeLists.txt
++++ b/ggml/src/CMakeLists.txt
+@@ -379,6 +379,9 @@ if (GGML_CUDA)
+         add_compile_definitions(GGML_CUDA_DMMV_X=${GGML_CUDA_DMMV_X})
+         add_compile_definitions(GGML_CUDA_MMV_Y=${GGML_CUDA_MMV_Y})
+         add_compile_definitions(K_QUANTS_PER_ITERATION=${GGML_CUDA_KQUANTS_ITER})
++    add_compile_definitions(GGML_CUDA_MIN_BATCH_OFFLOAD=${GGML_CUDA_MIN_BATCH_OFFLOAD})
++    add_compile_definitions(GGML_CUDA_FUSION=${GGML_CUDA_FUSION})
++    add_compile_definitions(GGML_CUDA_PEER_MAX_BATCH_SIZE=${GGML_CUDA_PEER_MAX_BATCH_SIZE})
+         add_compile_definitions(GGML_CUDA_PEER_MAX_BATCH_SIZE=${GGML_CUDA_PEER_MAX_BATCH_SIZE})
+         add_compile_definitions(GGML_CUDA_MIN_BATCH_OFFLOAD=${GGML_CUDA_MIN_BATCH_OFFLOAD})
+         add_compile_definitions(GGML_CUDA_FUSION=${GGML_CUDA_FUSION})
+@@ -553,6 +556,9 @@ if (GGML_HIPBLAS)
+     add_compile_definitions(GGML_CUDA_DMMV_X=${GGML_CUDA_DMMV_X})
+     add_compile_definitions(GGML_CUDA_MMV_Y=${GGML_CUDA_MMV_Y})
+     add_compile_definitions(K_QUANTS_PER_ITERATION=${GGML_CUDA_KQUANTS_ITER})
++    add_compile_definitions(GGML_CUDA_MIN_BATCH_OFFLOAD=${GGML_CUDA_MIN_BATCH_OFFLOAD})
++    add_compile_definitions(GGML_CUDA_FUSION=${GGML_CUDA_FUSION})
++    add_compile_definitions(GGML_CUDA_PEER_MAX_BATCH_SIZE=${GGML_CUDA_PEER_MAX_BATCH_SIZE})
+ 
+     if (GGML_HIP_UMA)
+         add_compile_definitions(GGML_HIP_UMA)
+diff --git a/ggml/src/ggml-cuda/mma_new.cuh b/ggml/src/ggml-cuda/mma_new.cuh
+index 5bba41c6..43345a05 100644
+--- a/ggml/src/ggml-cuda/mma_new.cuh
++++ b/ggml/src/ggml-cuda/mma_new.cuh
+@@ -178,7 +178,7 @@ namespace ggml_cuda_mma {
+             : "=r"(xi[0]), "=r"(xi[1])
+             : "l"(xs));
+ #else
+-        load_generic(xs0, stride);
++        load_generic(t, xs0, stride);
+         GGML_UNUSED(t);
+ #endif // INT8_MMA_AVAILABLE
+     }
+diff --git a/ggml/src/ggml-cuda/mmq_id_common.cuh b/ggml/src/ggml-cuda/mmq_id_common.cuh
+index 01806a10..0bd55554 100644
+--- a/ggml/src/ggml-cuda/mmq_id_common.cuh
++++ b/ggml/src/ggml-cuda/mmq_id_common.cuh
+@@ -268,7 +268,7 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
+ template<int width = WARP_SIZE>
+ static __device__ __forceinline__ int warp_reduce_sum(int x) {
+ #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+-    return __reduce_add_sync(0xffffffff, x);
++    return __reduce_add_sync((unsigned long long)0xffffffffull, x);
+ #else
+ #pragma unroll
+     for (int offset = width/2; offset > 0; offset >>= 1) {
+diff --git a/ggml/src/ggml-cuda/reduce.cu b/ggml/src/ggml-cuda/reduce.cu
+index c3177be0..cbafa803 100644
+--- a/ggml/src/ggml-cuda/reduce.cu
++++ b/ggml/src/ggml-cuda/reduce.cu
+@@ -389,7 +389,7 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
+             CUDA_CHECK(cudaEventRecord(info.all_ctx[j]->copy_event, info.all_ctx[j]->stream()));
+             task.ptrs[1] = (char *)dst->src[j]->data;
+             ggml_cuda_set_device(i);
+-            CUDA_CHECK(cudaStreamWaitEvent(info.all_ctx[i]->stream(), info.all_ctx[j]->copy_event));
++            CUDA_CHECK(cudaStreamWaitEvent(info.all_ctx[i]->stream(), info.all_ctx[j]->copy_event, 0));
+             if (dst->type == GGML_TYPE_F16) {
+                 k_reduce_add_T<half, CUDA_REDUCE_BLOCK_SIZE, 2><<<nblocks, CUDA_REDUCE_BLOCK_SIZE, 0, info.all_ctx[i]->stream()>>>(task);
+             } else {
+@@ -411,7 +411,7 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
+             int j = idx[(2*ii+2)%nhave];
+             task.ptrs[1] = (char *)dst->src[j]->data;
+             ggml_cuda_set_device(i);
+-            CUDA_CHECK(cudaStreamWaitEvent(info.all_ctx[i]->stream(), info.all_ctx[j]->copy_event));
++            CUDA_CHECK(cudaStreamWaitEvent(info.all_ctx[i]->stream(), info.all_ctx[j]->copy_event, 0));
+             if (dst->type == GGML_TYPE_F16) {
+                 k_reduce_add_T<half, CUDA_REDUCE_BLOCK_SIZE, 2><<<nblocks, CUDA_REDUCE_BLOCK_SIZE, 0, info.all_ctx[i]->stream()>>>(task);
+             } else {
+@@ -427,7 +427,7 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
+             int i = idx[(2*ii+2)%nhave];
+             ggml_cuda_set_device(i);
+             int j = idx[2*ii+1];
+-            CUDA_CHECK(cudaStreamWaitEvent(info.all_ctx[i]->stream(), info.all_ctx[j]->copy_event));
++            CUDA_CHECK(cudaStreamWaitEvent(info.all_ctx[i]->stream(), info.all_ctx[j]->copy_event, 0));
+         }
+         ggml_cuda_set_device(ctx.device);
+         if (ncopy > 0) {
+@@ -465,7 +465,7 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
+             for (int jj = 0; jj < nhave; ++jj) {
+                 if (jj == ii) continue;
+                 int j = idx[jj];
+-                CUDA_CHECK(cudaStreamWaitEvent(info.all_ctx[i]->stream(), info.all_ctx[j]->copy_event));
++                CUDA_CHECK(cudaStreamWaitEvent(info.all_ctx[i]->stream(), info.all_ctx[j]->copy_event, 0));
+                 task.ptrs[k++] = (char *)dst->src[j]->data + ii*nelem_per_device*elem_size;
+             }
+             int nblock = (this_nelem + CUDA_REDUCE_BLOCK_SIZE - 1)/CUDA_REDUCE_BLOCK_SIZE;
+@@ -512,7 +512,7 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
+             for (int jj = 0; jj < nhave; ++jj) {
+                 if (jj == ii) continue;
+                 int j = idx[jj];
+-                CUDA_CHECK(cudaStreamWaitEvent(info.all_ctx[i]->stream(), info.all_ctx[j]->copy_event));
++                CUDA_CHECK(cudaStreamWaitEvent(info.all_ctx[i]->stream(), info.all_ctx[j]->copy_event, 0));
+             }
+         }
+         ggml_cuda_set_device(ctx.device);
+diff --git a/ggml/src/ggml-cuda/solve_tri.cu b/ggml/src/ggml-cuda/solve_tri.cu
+index 726b08b9..b68ead75 100644
+--- a/ggml/src/ggml-cuda/solve_tri.cu
++++ b/ggml/src/ggml-cuda/solve_tri.cu
+@@ -2,7 +2,9 @@
+ #include "ggml.h"
+ #include "solve_tri.cuh"
+ #include "ggml-cuda.h"
++#if !defined(GGML_USE_HIPBLAS)
+ #include <cublas_v2.h>
++#endif
+ #include <cstdio>
+ 
+ #define MAX_N_FAST 64
+@@ -772,7 +774,7 @@ static void solve_tri_f32_cuda(const float * A,
+         // Configure extended shared memory for this kernel
+         static bool smem_configured_tiled = false;
+         if (!smem_configured_tiled) {
+-            cudaFuncSetAttribute(solve_tri_f32_256x256_tiled,
++            cudaFuncSetAttribute((const void*)solve_tri_f32_256x256_tiled,
+                 cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
+             smem_configured_tiled = true;
+         }
+diff --git a/ggml/src/ggml-cuda/vendors/hip.h b/ggml/src/ggml-cuda/vendors/hip.h
+index d1d16431..12095f2a 100644
+--- a/ggml/src/ggml-cuda/vendors/hip.h
++++ b/ggml/src/ggml-cuda/vendors/hip.h
+@@ -8,19 +8,19 @@
+ // for rocblas_initialize()
+ #include "rocblas/rocblas.h"
+ #endif // __HIP_PLATFORM_AMD__
+-#define CUBLAS_COMPUTE_16F HIPBLAS_R_16F
+-#define CUBLAS_COMPUTE_32F HIPBLAS_R_32F
+-#define CUBLAS_COMPUTE_32F_FAST_16F HIPBLAS_R_32F
++#define CUBLAS_COMPUTE_16F HIPBLAS_COMPUTE_16F
++#define CUBLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F
++#define CUBLAS_COMPUTE_32F_FAST_16F HIPBLAS_COMPUTE_32F_FAST_16F
+ #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
+ #define CUBLAS_GEMM_DEFAULT_TENSOR_OP HIPBLAS_GEMM_DEFAULT
+ #define CUBLAS_OP_N HIPBLAS_OP_N
+ #define CUBLAS_OP_T HIPBLAS_OP_T
+ #define CUBLAS_STATUS_SUCCESS HIPBLAS_STATUS_SUCCESS
+-#define CUBLAS_TF32_TENSOR_OP_MATH 0
++#define CUBLAS_TF32_TENSOR_OP_MATH HIPBLAS_DEFAULT_MATH
+ #define CUDA_R_16F  HIPBLAS_R_16F
+ #define CUDA_R_32F  HIPBLAS_R_32F
+ #define __shfl_xor_sync(mask, var, laneMask, width) __shfl_xor(var, laneMask, width)
+-#define cublasComputeType_t hipblasDatatype_t //deprecated, new hipblasComputeType_t not in 5.6
++#define cublasComputeType_t hipblasComputeType_t
+ #define cublasCreate hipblasCreate
+ #define cublasDestroy hipblasDestroy
+ #define cublasGemmEx hipblasGemmEx
+@@ -31,7 +31,7 @@
+ #define cublasSetStream hipblasSetStream
+ #define cublasSgemm hipblasSgemm
+ #define cublasStatus_t hipblasStatus_t
+-#define cudaDataType_t hipblasDatatype_t //deprecated, new hipblasDatatype not in 5.6
++#define cudaDataType_t hipDataType
+ #define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
+ #define cudaDeviceDisablePeerAccess hipDeviceDisablePeerAccess
+ #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
+@@ -176,3 +176,73 @@ static __device__ __forceinline__ half2 __shfl_xor(half2 var, int laneMask, int
+     return tmp.val;
+ }
+ #endif // defined(__HIP_PLATFORM_AMD__) && HIP_VERSION < 50600000
++
++
++// === ROCm HIP compatibility patches (ik_llama.cpp ROCm port) ===
++
++// bfloat16 type compatibility
++typedef __hip_bfloat16  nv_bfloat16;
++typedef __hip_bfloat162 nv_bfloat162;
++
++// Missing CUDA API mappings
++#define cudaOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
++
++// Override HIP native warp sync functions that enforce 64-bit masks
++// CUDA uses 32-bit masks; HIP ROCm 7.x enforces 64-bit via static_assert
++#ifdef __all_sync
++#undef __all_sync
++#endif
++#define __all_sync(mask, predicate) __all(predicate)
++
++#ifdef __any_sync
++#undef __any_sync
++#endif
++#define __any_sync(mask, predicate) __any(predicate)
++
++#ifdef __ballot_sync
++#undef __ballot_sync
++#endif
++#define __ballot_sync(mask, predicate) __ballot(predicate)
++
++#ifdef __shfl_sync
++#undef __shfl_sync
++#endif
++#define __shfl_sync(mask, var, laneMask, width) __shfl(var, laneMask, width)
++
++#ifdef __shfl_up_sync
++#undef __shfl_up_sync
++#endif
++#define __shfl_up_sync(mask, var, laneMask, width) __shfl_up(var, laneMask, width)
++
++#ifdef __shfl_down_sync
++#undef __shfl_down_sync
++#endif
++#define __shfl_down_sync(mask, var, laneMask, width) __shfl_down(var, laneMask, width)
++
++// Remove duplicate from original file
++// __shfl_xor_sync is already defined above
++
++
++// Fix 32-bit mask passed to __reduce_add_sync (HIP requires 64-bit)
++// Cannot macro-wrap templates, so fix at call sites instead
++
++// cuBLAS TRSM/math mode mappings for solve_tri.cu
++#define cublasMath_t hipblasMath_t
++#define cublasGetMathMode(handle, mode) CUBLAS_STATUS_SUCCESS
++#define cublasStrsmBatched hipblasStrsmBatched
++#define cublasDtrsmBatched hipblasDtrsmBatched
++#define CUBLAS_SIDE_LEFT HIPBLAS_SIDE_LEFT
++#define CUBLAS_SIDE_RIGHT HIPBLAS_SIDE_RIGHT
++#define CUBLAS_FILL_MODE_UPPER HIPBLAS_FILL_MODE_UPPER
++#define CUBLAS_FILL_MODE_LOWER HIPBLAS_FILL_MODE_LOWER
++#define CUBLAS_DIAG_UNIT HIPBLAS_DIAG_UNIT
++#define CUBLAS_DIAG_NON_UNIT HIPBLAS_DIAG_NON_UNIT
++
++// cudaFunc attribute mappings
++#define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
++#define cudaFuncSetAttribute hipFuncSetAttribute
++
++// cuBLAS BF16 data type
++#define CUDA_R_16BF HIP_R_16BF
++
++// hipblasDatatype_t was removed in newer hipBLAS — use hipDataType instead
