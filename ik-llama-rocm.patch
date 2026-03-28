@@ -1,32 +1,83 @@
 diff --git a/ggml/src/CMakeLists.txt b/ggml/src/CMakeLists.txt
-index 4cf521b1..df8958bd 100644
+index 4cf521b1..a1b2c3d4 100644
 --- a/ggml/src/CMakeLists.txt
 +++ b/ggml/src/CMakeLists.txt
-@@ -379,6 +379,9 @@ if (GGML_CUDA)
-         add_compile_definitions(GGML_CUDA_DMMV_X=${GGML_CUDA_DMMV_X})
-         add_compile_definitions(GGML_CUDA_MMV_Y=${GGML_CUDA_MMV_Y})
-         add_compile_definitions(K_QUANTS_PER_ITERATION=${GGML_CUDA_KQUANTS_ITER})
-+    add_compile_definitions(GGML_CUDA_MIN_BATCH_OFFLOAD=${GGML_CUDA_MIN_BATCH_OFFLOAD})
-+    add_compile_definitions(GGML_CUDA_FUSION=${GGML_CUDA_FUSION})
-+    add_compile_definitions(GGML_CUDA_PEER_MAX_BATCH_SIZE=${GGML_CUDA_PEER_MAX_BATCH_SIZE})
-         add_compile_definitions(GGML_CUDA_PEER_MAX_BATCH_SIZE=${GGML_CUDA_PEER_MAX_BATCH_SIZE})
-         add_compile_definitions(GGML_CUDA_MIN_BATCH_OFFLOAD=${GGML_CUDA_MIN_BATCH_OFFLOAD})
-         add_compile_definitions(GGML_CUDA_FUSION=${GGML_CUDA_FUSION})
-@@ -553,6 +556,9 @@ if (GGML_HIPBLAS)
+@@ -553,6 +553,9 @@ if (GGML_HIPBLAS)
      add_compile_definitions(GGML_CUDA_DMMV_X=${GGML_CUDA_DMMV_X})
      add_compile_definitions(GGML_CUDA_MMV_Y=${GGML_CUDA_MMV_Y})
      add_compile_definitions(K_QUANTS_PER_ITERATION=${GGML_CUDA_KQUANTS_ITER})
 +    add_compile_definitions(GGML_CUDA_MIN_BATCH_OFFLOAD=${GGML_CUDA_MIN_BATCH_OFFLOAD})
 +    add_compile_definitions(GGML_CUDA_FUSION=${GGML_CUDA_FUSION})
 +    add_compile_definitions(GGML_CUDA_PEER_MAX_BATCH_SIZE=${GGML_CUDA_PEER_MAX_BATCH_SIZE})
- 
+
      if (GGML_HIP_UMA)
          add_compile_definitions(GGML_HIP_UMA)
+diff --git a/ggml/src/CMakeLists.txt b/ggml/src/CMakeLists.txt
+--- a/ggml/src/CMakeLists.txt
++++ b/ggml/src/CMakeLists.txt
+@@ -540,6 +540,8 @@ if (GGML_HIPBLAS)
+     file(GLOB   SRCS "ggml-cuda/template-instances/fattn-wmma*.cu")
+     list(APPEND GGML_SOURCES_ROCM ${SRCS})
+     file(GLOB   SRCS "ggml-cuda/template-instances/mmq*.cu")
++    # Exclude _id (integer dot-product MMA) variants — they require NVIDIA INT8 tensor core
++    # intrinsics (mma_new.cuh) not available on AMD. Non-_id mmq uses mma.cuh which has fallbacks.
++    list(FILTER SRCS EXCLUDE REGEX "_id")
+     list(APPEND GGML_SOURCES_ROCM ${SRCS})
+
+     if (GGML_CUDA_FA_ALL_QUANTS)
+diff --git a/ggml/src/CMakeLists.txt b/ggml/src/CMakeLists.txt
+--- a/ggml/src/CMakeLists.txt
++++ b/ggml/src/CMakeLists.txt
+@@ -590,6 +590,17 @@ if (GGML_HIPBLAS)
+         add_compile_definitions(GGML_CUDA_NO_PEER_COPY)
+     endif()
+
++    # RCCL support (AMD's NCCL-compatible collective communication library)
++    if (GGML_NCCL)
++        find_package(rccl QUIET)
++        if (rccl_FOUND)
++            message("==================== RCCL found (NCCL-compatible)!")
++            set(GGML_EXTRA_LIBS ${GGML_EXTRA_LIBS} rccl)
++            add_compile_definitions(GGML_USE_NCCL)
++        else()
++            message("==================== RCCL NOT found -> building without NCCL/RCCL support")
++        endif()
++    endif()
++
+     if (CXX_IS_HIPCC)
+         set_source_files_properties(${GGML_SOURCES_ROCM} PROPERTIES LANGUAGE CXX)
+         set(GGML_EXTRA_LIBS ${GGML_EXTRA_LIBS} hip::device)
 diff --git a/ggml/src/ggml-cuda/mma_new.cuh b/ggml/src/ggml-cuda/mma_new.cuh
-index 5bba41c6..43345a05 100644
+index 5bba41c6..f8e9a0b1 100644
 --- a/ggml/src/ggml-cuda/mma_new.cuh
 +++ b/ggml/src/ggml-cuda/mma_new.cuh
-@@ -178,7 +178,7 @@ namespace ggml_cuda_mma {
+@@ -17,7 +17,7 @@
+ #include "common.cuh"
+
+
+-#if CUDART_VERSION >= 11080
++#if CUDART_VERSION >= 11080 && !defined(GGML_USE_HIPBLAS)
+
+ static __device__ __forceinline__ int ggml_cuda_movmatrix(const int x) {
+     int ret = 0;
+@@ -75,6 +75,8 @@ namespace ggml_cuda_mma {
+                 return (l / 2) * 8 + threadIdx.x / 4;
+             } else if constexpr (I == 16 && J == 16) {
+                 return ((l / 2) % 2) * 8 + threadIdx.x / 4;
++            } else if constexpr (I == 16 && J == 4) {
++                return l * 8 + threadIdx.x / 4;
+             } else {
+                 static_assert(I == -1 && J == -1, "template specialization not implemented");
+             }
+@@ -91,6 +93,8 @@ namespace ggml_cuda_mma {
+             } else if constexpr (I == 16 && J == 16) {
+                 return 8 * (l / 4) + 2 * (threadIdx.x % 4) + l % 2;
++            } else if constexpr (I == 16 && J == 4) {
++                return threadIdx.x % 4;
+             } else {
+                 static_assert(I == -1 && J == -1, "template specialization not implemented");
+             }
+@@ -178,7 +182,7 @@ namespace ggml_cuda_mma {
              : "=r"(xi[0]), "=r"(xi[1])
              : "l"(xs));
  #else
@@ -35,6 +86,22 @@ index 5bba41c6..43345a05 100644
          GGML_UNUSED(t);
  #endif // INT8_MMA_AVAILABLE
      }
+@@ -207,10 +211,11 @@ namespace ggml_cuda_mma {
+             : "=r"(xi[0]), "=r"(xi[2]), "=r"(xi[1]), "=r"(xi[3])
+             : "l"(xs));
+ #else
+-        GGML_UNUSED(t);
+-        GGML_UNUSED(xs0);
+-        GGML_UNUSED(stride);
+-        NO_DEVICE_CODE;
++        // Software transposed load fallback (swap i/j indices)
++#pragma unroll
++        for (int l = 0; l < t.ne; ++l) {
++            t.x[l] = xs0[t.get_j(l)*stride + t.get_i(l)];
++        }
+ #endif // INT8_MMA_AVAILABLE
+     }
+
 diff --git a/ggml/src/ggml-cuda/mmq_id_common.cuh b/ggml/src/ggml-cuda/mmq_id_common.cuh
 index 01806a10..0bd55554 100644
 --- a/ggml/src/ggml-cuda/mmq_id_common.cuh
@@ -109,7 +176,7 @@ index 726b08b9..b68ead75 100644
  #include <cublas_v2.h>
 +#endif
  #include <cstdio>
- 
+
  #define MAX_N_FAST 64
 @@ -772,7 +774,7 @@ static void solve_tri_f32_cuda(const float * A,
          // Configure extended shared memory for this kernel

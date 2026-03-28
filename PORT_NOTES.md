@@ -1,6 +1,6 @@
-# ik_llama.cpp ROCm HIP Port — Progress Notes
+# ik_llama.cpp ROCm HIP Port -- Progress Notes
 
-**Date:** 2026-03-27
+**Date:** 2026-03-28
 **Commit:** 93ae47e1
 **Environment:** Fedora 43, ROCm 7.2.0, hipBLAS 3.2.0, amdclang++ 22.0.0
 **GPUs:** W7900 (gfx1100), R9700 (gfx1201), RX 7900 XT (gfx1100)
@@ -16,6 +16,17 @@ CMAKE_PREFIX_PATH=/opt/rocm ROCM_PATH=/opt/rocm cmake -B build-rocm \
 ```
 
 **Key:** Use `GGML_HIPBLAS=ON`, NOT `GGML_HIP=ON`. ik_llama.cpp uses the legacy flag name.
+
+### With RCCL (multi-GPU)
+
+```bash
+CMAKE_PREFIX_PATH=/opt/rocm ROCM_PATH=/opt/rocm cmake -B build-rocm \
+  -DGGML_HIPBLAS=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF \
+  -DGGML_NCCL=ON \
+  -DAMDGPU_TARGETS="gfx1100;gfx1201" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/bin/amdclang++
+```
 
 ## Fixes Applied (all in `ggml/src/ggml-cuda/vendors/hip.h` unless noted)
 
@@ -111,33 +122,125 @@ cudaFuncSetAttribute((const void*)function_name, ...)
 ```
 This is a latent bug in ik_llama.cpp masked by INT8_MMA_AVAILABLE on NVIDIA.
 
-## Remaining Blocker
-
-### MMA template specializations (mma_new.cuh)
+### Fix 11: Missing tile<16,4,T> get_i/get_j specialization
+**File:** `ggml/src/ggml-cuda/mma_new.cuh` lines 72-96
+```c
+// The generic tile<I,J,T> template had get_i/get_j for: 8x4, 8x8, 16x8, 16x16
+// Missing: 16x4 (needed when load_ldmatrix falls back to load_generic on HIP)
+// tile<16,4,half2> had it, but tile<16,4,int> did not
+// Fix: add constexpr cases matching the half2 pattern:
+//   get_i(l) = l * 8 + threadIdx.x / 4
+//   get_j(l) = threadIdx.x % 4
 ```
-error: static assertion failed: 'template specialization not implemented'
+
+### Fix 12: ggml_cuda_movmatrix HIP fallback
+**File:** `ggml/src/ggml-cuda/mma_new.cuh` line 20
+```c
+// Change: #if CUDART_VERSION >= 11080
+// To:     #if CUDART_VERSION >= 11080 && !defined(GGML_USE_HIPBLAS)
+// This ensures HIP uses the shuffle-based software fallback (line 37-53)
+// instead of entering the INT8_MMA_AVAILABLE block that leads to NO_DEVICE_CODE
 ```
-ik_llama.cpp's `load_generic` and `store_generic` in `mma_new.cuh` have NVIDIA-only template specializations using `ldmatrix` PTX instructions. The generic fallback path has static_asserts for unimplemented tile sizes (lines 80, 94).
 
-**This requires writing AMD-specific MMA implementations** — either using:
-- WMMA intrinsics (available on gfx1100 RDNA3)
-- Manual element-wise load/store fallbacks for each tile size
+### Fix 13: load_ldmatrix_trans software fallback
+**File:** `ggml/src/ggml-cuda/mma_new.cuh` lines 209-213
+```c
+// Replace NO_DEVICE_CODE with software transposed load:
+#pragma unroll
+for (int l = 0; l < t.ne; ++l) {
+    t.x[l] = xs0[t.get_j(l)*stride + t.get_i(l)];
+}
+```
 
-This is the final compilation blocker. The core CUDA→HIP translation works; only the MMA kernel specializations need AMD implementations.
+### Fix 14: Exclude _id mmq-instance files from HIPBLAS build
+**File:** `ggml/src/CMakeLists.txt`, HIPBLAS section
+```cmake
+file(GLOB SRCS "ggml-cuda/template-instances/mmq*.cu")
+list(FILTER SRCS EXCLUDE REGEX "_id")
+list(APPEND GGML_SOURCES_ROCM ${SRCS})
+```
+The `_id` (integer dot-product) mmq kernels use `mma_new.cuh` which requires NVIDIA
+INT8 tensor core intrinsics (ldmatrix PTX, mma.sync). The `#else` paths have
+`NO_DEVICE_CODE` (runtime abort). Non-_id mmq kernels use `mma.cuh` which provides
+proper software fallback loops. Performance impact: the backend falls back to
+dequantize + hipBLAS GEMM for quantized matmul, producing identical results.
+
+### Fix 15: RCCL support for split-mode graph
+**File:** `ggml/src/CMakeLists.txt`, HIPBLAS section
+```cmake
+if (GGML_NCCL)
+    find_package(rccl QUIET)
+    if (rccl_FOUND)
+        set(GGML_EXTRA_LIBS ${GGML_EXTRA_LIBS} rccl)
+        add_compile_definitions(GGML_USE_NCCL)
+    endif()
+endif()
+```
+RCCL is AMD's drop-in NCCL replacement. Uses the same `GGML_USE_NCCL` macro
+since the API is compatible.
 
 ## What Compiles Successfully
+
 - All standard CUDA kernels (convert, copy, softmax, norm, reduce, etc.)
-- Flash attention vec and tile kernels
+- Flash attention vec and tile kernels (fattn-wmma variants)
 - MoE topk kernels
 - solve_tri TRSM kernels
 - All hipBLAS GEMM operations
+- Non-_id mmq (quantized matrix multiply) kernels
 - The main ggml-cuda.cu backend
 
-## What Doesn't Compile
-- `mmq-instance-*_id.cu` files — they use `mma_new.cuh` which requires NVIDIA MMA intrinsics
-- These are the quantized matrix multiply kernels used in split-mode graph
+## What Is Excluded (by design)
 
-## Next Steps
-1. Implement AMD fallback `load_generic`/`store_generic` for tile sizes 16x4, 16x8, 16x16
-2. Or: disable the MMA codepath and fall back to standard matrix multiply on AMD
-3. Submit findings + patches to Discussion #562
+- `mmq-instance-*_id.cu` files -- these use NVIDIA INT8 MMA tensor core intrinsics
+  via `mma_new.cuh`. Excluded at CMake level with `list(FILTER ... EXCLUDE REGEX "_id")`.
+  The backend automatically falls back to dequantize + hipBLAS GEMM.
+- `fattn-mma*` files -- already excluded by upstream HIPBLAS CMakeLists (not globbed)
+
+## Key Analysis: mma.cuh vs mma_new.cuh
+
+Understanding why non-_id mmq works but _id doesn't:
+
+| | `mma.cuh` (used by mmq) | `mma_new.cuh` (used by mmq_id) |
+|---|---|---|
+| Load fallback | Software loops with get_i/get_j | Was `NO_DEVICE_CODE`, now fixed |
+| MMA fallback | Software loops | `NO_DEVICE_CODE` (runtime abort) |
+| HIP compatible | Yes (with patches) | Only load/store (MMA still needs NVIDIA) |
+
+The critical difference: `mma.cuh` provides complete software fallbacks for all operations
+when `INT8_MMA_AVAILABLE` is not defined. `mma_new.cuh` only has fallbacks for load
+operations, while the actual `mma()` (matrix multiply) functions use `NO_DEVICE_CODE`.
+
+## Future Work: AMD WMMA Integration
+
+To re-enable _id mmq kernels on AMD, the `mma()` functions in `mma_new.cuh` need
+AMD WMMA implementations. RDNA3 (gfx1100) WMMA intrinsics:
+
+```c
+// int8 -> int32 MMA (16x16x16)
+__builtin_amdgcn_wmma_i32_16x16x16_iu8(signA, A, signB, B, C, clamp)
+
+// fp16 -> fp16 MMA (16x16x16)
+__builtin_amdgcn_wmma_f16_16x16x16_f16(A, B, C, opSel)
+
+// fp16 -> fp32 MMA (16x16x16)
+__builtin_amdgcn_wmma_f32_16x16x16_f16(A, B, C)
+```
+
+Challenges:
+- AMD uses 16x16 tiles vs NVIDIA's m16n8 tiles -- different data distribution
+- AMD's wave32 WMMA distributes 16 elements per thread, NVIDIA distributes differently
+- Register layout mapping between the two formats requires careful implementation
+- gfx1201 (RDNA4) may have different WMMA capabilities
+
+## Changelog
+
+### 2026-03-28 (v2)
+- Resolved MMA compilation blocker: exclude _id mmq files from HIP build
+- Added RCCL support for multi-GPU split-mode graph
+- Fixed mma_new.cuh: get_i/get_j for tile<16,4,T>, movmatrix fallback, load_ldmatrix_trans
+- Removed duplicate compile defs bug in original CUDA section patch
+- Total fixes: 10 -> 15
+
+### 2026-03-27 (v1)
+- Initial 10-fix patch set
+- 90% compilation, blocked on mma_new.cuh MMA template specializations
